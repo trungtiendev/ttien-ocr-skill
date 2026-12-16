@@ -22,7 +22,20 @@ if str(SCRIPT_DIR) not in sys.path:
 import catalog  # noqa: E402
 import setup_env  # noqa: E402
 
-SUBCOMMANDS = {"run", "models", "download", "switch", "server", "doctor"}
+SUBCOMMANDS = {"run", "batch", "models", "download", "switch", "server", "doctor"}
+
+SUPPORTED_EXTENSIONS = {
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".tiff",
+    ".tif",
+    ".bmp",
+    ".avif",
+}
 
 
 def _state_file(data_dir: Path) -> Path:
@@ -449,6 +462,378 @@ def cmd_run(args: argparse.Namespace) -> int:
             stop_llama_server(cfg, quiet_stdout=args.stdout)
 
 
+def discover_batch_files(input_dir: Path, recursive: bool = True) -> list[Path]:
+    """Discover supported PDF/image files in deterministic sorted order, skipping dotfiles."""
+    if not input_dir.exists():
+        raise FileNotFoundError(f"Input directory does not exist: {input_dir}")
+    if not input_dir.is_dir():
+        raise NotADirectoryError(f"Input path is not a directory: {input_dir}")
+
+    discovered: list[Path] = []
+    if recursive:
+        for root, dirs, filenames in os.walk(input_dir):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            root_path = Path(root)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                if os.path.splitext(fname)[1].lower() in SUPPORTED_EXTENSIONS:
+                    candidate = root_path / fname
+                    if candidate.is_file():
+                        discovered.append(candidate)
+    else:
+        for entry in sorted(input_dir.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith(".") or not entry.is_file():
+                continue
+            if entry.suffix.lower() in SUPPORTED_EXTENSIONS:
+                discovered.append(entry)
+    discovered.sort(key=lambda p: p.relative_to(input_dir).as_posix())
+    return discovered
+
+
+def find_stem_collisions(input_dir: Path, files: list[Path]) -> set[tuple[Path, str]]:
+    """Return (rel_parent, lower_stem) pairs that appear more than once in the same folder."""
+    counts: dict[tuple[Path, str], int] = {}
+    for file_path in files:
+        rel = file_path.relative_to(input_dir)
+        key = (rel.parent, file_path.stem.lower())
+        counts[key] = counts.get(key, 0) + 1
+    return {key for key, count in counts.items() if count > 1}
+
+
+def resolve_batch_output_target(
+    input_dir: Path,
+    file_path: Path,
+    output_dir: Path,
+    collision_stems: set[tuple[Path, str]],
+) -> tuple[Path, Path, Path]:
+    """Compute (chandra_out_parent, expected_md, expected_meta) preserving subfolder tree."""
+    rel = file_path.relative_to(input_dir)
+    base_parent = output_dir / rel.parent
+    key = (rel.parent, file_path.stem.lower())
+    if key in collision_stems:
+        ext_tag = file_path.suffix.lstrip(".").lower() or "file"
+        chandra_out_parent = base_parent / f"{file_path.stem}_{ext_tag}"
+    else:
+        chandra_out_parent = base_parent
+
+    safe_stem = os.path.basename(file_path.stem) or "document"
+    expected_md = chandra_out_parent / safe_stem / f"{safe_stem}.md"
+    expected_meta = chandra_out_parent / safe_stem / f"{safe_stem}_metadata.json"
+    return chandra_out_parent, expected_md, expected_meta
+
+
+def is_file_completed(expected_md: Path, expected_meta: Path) -> bool:
+    """Return True if both Markdown and metadata outputs exist for a file."""
+    return expected_md.is_file() and expected_meta.is_file()
+
+
+def _format_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    if secs < 60:
+        return f"{secs}s"
+    mins, rem_secs = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m {rem_secs:02d}s"
+    hours, rem_mins = divmod(mins, 60)
+    return f"{hours}h {rem_mins:02d}m"
+
+
+def _read_failed_list(failed_file: Path) -> list[str]:
+    if not failed_file.is_file():
+        return []
+    items: list[str] = []
+    seen: set[str] = set()
+    for raw in failed_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if line and line not in seen:
+            seen.add(line)
+            items.append(line)
+    return items
+
+
+def _write_failed_list(failed_file: Path, rel_paths: list[str] | set[str]) -> None:
+    cleaned = sorted({p.strip() for p in rel_paths if p and p.strip()})
+    if cleaned:
+        failed_file.parent.mkdir(parents=True, exist_ok=True)
+        failed_file.write_text("\n".join(cleaned) + "\n", encoding="utf-8")
+    elif failed_file.exists():
+        try:
+            failed_file.unlink()
+        except OSError:
+            pass
+
+
+def _append_manifest(manifest_file: Path, record: dict[str, Any]) -> None:
+    manifest_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(manifest_file, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _is_under_dir(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def cmd_batch(args: argparse.Namespace) -> int:
+    cfg = catalog.load_config()
+    _require_configured(cfg)
+
+    input_dir = Path(args.input_dir).expanduser().resolve()
+    output_dir = Path(args.output_dir).expanduser().resolve()
+    if not input_dir.exists() or not input_dir.is_dir():
+        raise NotADirectoryError(f"Input directory does not exist: {input_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest_file = output_dir / "_batch_manifest.jsonl"
+    failed_file = output_dir / "_batch_failed.txt"
+    recursive = not args.no_recursive
+
+    all_discovered = [
+        p for p in discover_batch_files(input_dir, recursive=recursive)
+        if not _is_under_dir(p, output_dir)
+    ]
+    collision_stems = find_stem_collisions(input_dir, all_discovered)
+
+    if args.retry_failed:
+        raw_failed = _read_failed_list(failed_file)
+        if not raw_failed:
+            print(f"[ttien-ocr] No failed entries found in {failed_file}.")
+            return 0
+        target_files: list[Path] = []
+        for rel_str in raw_failed:
+            candidate = (input_dir / rel_str).resolve()
+            if candidate.is_file():
+                target_files.append(candidate)
+            else:
+                print(f"[ttien-ocr] Warning: failed path no longer exists, skipping: {rel_str}", file=sys.stderr)
+        if not target_files:
+            print("[ttien-ocr] None of the failed paths exist on disk anymore.")
+            return 0
+    else:
+        target_files = all_discovered
+
+    quant, mmproj, model_path, mmproj_path = _resolve_model_selection(
+        cfg,
+        quant_override=args.quant,
+        mmproj_override=args.mmproj,
+    )
+    port = int(cfg.get("TTIEN_OCR_PORT", str(catalog.DEFAULT_PORT)))
+    ctx = args.ctx if args.ctx is not None else int(cfg.get("TTIEN_OCR_CTX", str(catalog.QUANT_CATALOG[quant]["recommended_ctx"])))
+    ngl = int(cfg.get("TTIEN_OCR_NGL", "99"))
+    reasoning = args.reasoning or cfg.get("TTIEN_OCR_REASONING", "off")
+
+    pre_completed = 0
+    if not args.overwrite:
+        for fp in target_files:
+            _, exp_md, exp_meta = resolve_batch_output_target(input_dir, fp, output_dir, collision_stems)
+            if is_file_completed(exp_md, exp_meta):
+                pre_completed += 1
+
+    total = len(target_files)
+    pending = total - pre_completed
+    effective_pending = min(pending, args.limit) if args.limit is not None else pending
+
+    print("== ttien-ocr Batch Plan ==")
+    print(f"  Input dir   : {input_dir}")
+    print(f"  Output dir  : {output_dir}")
+    print(f"  Model       : {quant} (mmproj={mmproj}, ctx={ctx}, ngl={ngl})")
+    print(f"  Workers/Bat : max_workers={args.max_workers}, batch_size={args.batch_size}")
+    print(f"  Files       : total={total}, already_done={pre_completed}, pending={pending}" + (f" (limit={args.limit})" if args.limit is not None else ""))
+
+    if total == 0 or pending == 0:
+        print("[ttien-ocr] Nothing to process.")
+        return 0
+
+    if args.dry_run:
+        print("[ttien-ocr] Dry run requested; no OCR executed.")
+        return 0
+
+    ensure_server_running(
+        cfg=cfg,
+        model_path=model_path,
+        mmproj_path=mmproj_path,
+        quant=quant,
+        mmproj=mmproj,
+        ctx=ctx,
+        ngl=ngl,
+        reasoning=reasoning,
+        port=port,
+    )
+
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["VLLM_API_BASE"] = f"http://127.0.0.1:{port}/v1"
+    env["VLLM_MODEL_NAME"] = cfg.get("VLLM_MODEL_NAME", catalog.DEFAULT_MODEL_ALIAS)
+    env["VLLM_API_KEY"] = cfg.get("VLLM_API_KEY", "EMPTY")
+
+    failed_set = set(_read_failed_list(failed_file))
+    succeeded = 0
+    skipped = 0
+    failed = 0
+    attempted = 0
+    run_durations: list[float] = []
+    batch_start = time.monotonic()
+    interrupted = False
+
+    try:
+        for fp in target_files:
+            rel_posix = fp.relative_to(input_dir).as_posix()
+            chandra_out_parent, expected_md, expected_meta = resolve_batch_output_target(
+                input_dir, fp, output_dir, collision_stems
+            )
+
+            if not args.overwrite and is_file_completed(expected_md, expected_meta):
+                skipped += 1
+                if rel_posix in failed_set:
+                    failed_set.discard(rel_posix)
+                    _write_failed_list(failed_file, failed_set)
+                continue
+
+            if args.limit is not None and attempted >= args.limit:
+                print(f"[ttien-ocr] Reached --limit={args.limit}, stopping batch cleanly.")
+                break
+
+            attempted += 1
+            chandra_out_parent.mkdir(parents=True, exist_ok=True)
+            chandra_cmd = build_chandra_command(
+                chandra_bin=cfg["TTIEN_OCR_CHANDRA_BIN"],
+                input_path=fp,
+                output_path=chandra_out_parent,
+                port=port,
+                model_alias=cfg.get("VLLM_MODEL_NAME", catalog.DEFAULT_MODEL_ALIAS),
+                api_key=cfg.get("VLLM_API_KEY", "EMPTY"),
+                stdout_mode=False,
+                no_images=args.no_images,
+                include_headers_footers=args.include_headers_footers,
+                no_html=args.no_html,
+                no_chunks=args.no_chunks,
+                paginate_output=args.paginate_output,
+                batch_size=args.batch_size,
+                max_workers=args.max_workers,
+                max_output_tokens=args.max_output_tokens,
+            )
+
+            file_t0 = time.monotonic()
+            max_attempts = 1 + max(0, int(args.file_retries))
+            timeout_sec = args.file_timeout if args.file_timeout and args.file_timeout > 0 else None
+            ok = False
+            err_msg = ""
+
+            for attempt in range(max_attempts):
+                if not check_server_health(port, timeout=2.0):
+                    print("[ttien-ocr] llama-server unhealthy, restarting...", file=sys.stderr)
+                    stop_llama_server(cfg)
+                    start_llama_server(
+                        cfg=cfg,
+                        model_path=model_path,
+                        mmproj_path=mmproj_path,
+                        quant=quant,
+                        mmproj=mmproj,
+                        ctx=ctx,
+                        ngl=ngl,
+                        reasoning=reasoning,
+                        port=port,
+                    )
+
+                timed_out = False
+                try:
+                    res = subprocess.run(
+                        chandra_cmd,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=timeout_sec,
+                        check=False,
+                    )
+                    if res.returncode == 0 and is_file_completed(expected_md, expected_meta):
+                        ok = True
+                        break
+                    stderr_tail = (res.stderr or res.stdout or "").strip().splitlines()[-3:]
+                    err_msg = f"exit={res.returncode}" + (": " + " | ".join(stderr_tail) if stderr_tail else "")
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    err_msg = f"timeout after {timeout_sec}s"
+
+                if attempt + 1 < max_attempts:
+                    if timed_out or not check_server_health(port, timeout=2.0):
+                        stop_llama_server(cfg)
+                        start_llama_server(
+                            cfg=cfg,
+                            model_path=model_path,
+                            mmproj_path=mmproj_path,
+                            quant=quant,
+                            mmproj=mmproj,
+                            ctx=ctx,
+                            ngl=ngl,
+                            reasoning=reasoning,
+                            port=port,
+                        )
+
+            elapsed_file = time.monotonic() - file_t0
+            run_durations.append(elapsed_file)
+
+            if ok:
+                succeeded += 1
+                if rel_posix in failed_set:
+                    failed_set.discard(rel_posix)
+                    _write_failed_list(failed_file, failed_set)
+                status_tag = "ok"
+            else:
+                failed += 1
+                failed_set.add(rel_posix)
+                _write_failed_list(failed_file, failed_set)
+                status_tag = "failed"
+                print(f"[ttien-ocr] FAILED {rel_posix}: {err_msg}", file=sys.stderr)
+
+            _append_manifest(
+                manifest_file,
+                {
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "rel_path": rel_posix,
+                    "status": status_tag,
+                    "duration_s": round(elapsed_file, 2),
+                    "output_md": str(expected_md) if ok else None,
+                    "error": err_msg if not ok else None,
+                },
+            )
+
+            done_total = skipped + attempted
+            remaining_work = max(0, effective_pending - attempted)
+            avg_s = sum(run_durations) / len(run_durations)
+            eta_str = _format_duration(avg_s * remaining_work)
+            print(
+                f"[{done_total}/{total} | ok={succeeded} skip={skipped} fail={failed} "
+                f"| {elapsed_file:.1f}s | ETA {eta_str}] {rel_posix}",
+                flush=True,
+            )
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\n[ttien-ocr] Batch interrupted by user (Ctrl+C). Progress saved; re-run the same command to resume.", file=sys.stderr)
+    finally:
+        _write_failed_list(failed_file, failed_set)
+        if args.stop_after:
+            stop_llama_server(cfg)
+
+    total_elapsed = _format_duration(time.monotonic() - batch_start)
+    print("\n== Batch Summary ==")
+    print(f"  Elapsed  : {total_elapsed}")
+    print(f"  Result   : ok={succeeded}, skipped={skipped}, failed={failed}, total={total}")
+    print(f"  Manifest : {manifest_file}")
+    if failed_set:
+        print(f"  Failed   : {failed_file} ({len(failed_set)} file(s) — retry with `--retry-failed`)")
+
+    if interrupted:
+        return 130
+    return 0 if failed == 0 else 2
+
+
 def cmd_models(args: argparse.Namespace) -> int:
     cfg = catalog.load_config()
     hw = catalog.detect_hardware()
@@ -676,6 +1061,36 @@ def build_parser() -> argparse.ArgumentParser:
     server_grp.add_argument("--stop-after", action="store_true", help="Stop llama-server after OCR completes.")
     server_grp.add_argument("--keep-server", action="store_true", help="Keep llama-server running (default).")
 
+    # batch
+    p_batch = sub.add_parser(
+        "batch",
+        help="Resumable batch OCR for large folders (preserves subfolder tree, tracks failures).",
+    )
+    p_batch.add_argument("input_dir", help="Root folder containing PDFs/images.")
+    p_batch.add_argument("output_dir", help="Root output folder.")
+    p_batch.add_argument("--no-recursive", action="store_true", help="Only process files directly in input_dir.")
+    p_batch.add_argument("--overwrite", action="store_true", help="Re-OCR files that already have output.")
+    p_batch.add_argument("--retry-failed", action="store_true", help="Retry only paths listed in _batch_failed.txt.")
+    p_batch.add_argument("--limit", type=int, default=None, help="Process at most N pending files in this run.")
+    p_batch.add_argument("--dry-run", action="store_true", help="Scan files and print batch plan without running OCR.")
+    p_batch.add_argument("--batch-size", type=int, default=4, help="Pages per batch sent to Chandra (default: 4).")
+    p_batch.add_argument("--max-workers", type=int, default=1, help="Parallel workers per PDF (default: 1 for local llama-server).")
+    p_batch.add_argument("--file-timeout", type=int, default=1800, help="Per-file timeout in seconds (0 = none, default: 1800).")
+    p_batch.add_argument("--file-retries", type=int, default=1, help="Retries per failed file with server health recovery (default: 1).")
+    p_batch.add_argument("--no-images", action="store_true", help="Do not save cropped images.")
+    p_batch.add_argument("--include-headers-footers", action="store_true", help="Include page headers and footers.")
+    p_batch.add_argument("--no-html", action="store_true", help="Do not save .html output.")
+    p_batch.add_argument("--no-chunks", action="store_true", help="Do not save _chunks.json output.")
+    p_batch.add_argument("--paginate-output", action="store_true", help="Insert page separators between pages.")
+    p_batch.add_argument("--max-output-tokens", type=int, default=None, help="Max output tokens per page.")
+    p_batch.add_argument("--quant", type=str, default=None, help="Temporarily use/download another quantization.")
+    p_batch.add_argument("--mmproj", type=str, default=None, help="Override mmproj precision (f16, bf16, q8_0).")
+    p_batch.add_argument("--reasoning", choices=["on", "off"], default=None, help="Override --reasoning mode.")
+    p_batch.add_argument("--ctx", type=int, default=None, help="Override llama-server context length.")
+    batch_srv_grp = p_batch.add_mutually_exclusive_group()
+    batch_srv_grp.add_argument("--stop-after", action="store_true", help="Stop llama-server after batch completes.")
+    batch_srv_grp.add_argument("--keep-server", action="store_true", help="Keep llama-server running (default).")
+
     # models
     p_models = sub.add_parser("models", help="Show detected hardware and GGUF quantizations.")
     p_models.add_argument("--all", action="store_true", help="Show all 14 quantizations (default shows featured 8).")
@@ -726,6 +1141,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if parsed.command == "run":
             return cmd_run(parsed)
+        if parsed.command == "batch":
+            return cmd_batch(parsed)
         if parsed.command == "models":
             return cmd_models(parsed)
         if parsed.command == "download":

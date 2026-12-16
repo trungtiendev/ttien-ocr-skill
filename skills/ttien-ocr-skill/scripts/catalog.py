@@ -241,6 +241,14 @@ def detect_ram_gb() -> float:
     return 8.0
 
 
+def parse_cuda_version_from_smi(smi_banner: str) -> tuple[int, int] | None:
+    """Parse CUDA driver version from nvidia-smi banner output."""
+    m = re.search(r"CUDA(?:\s+UMD)?\s+Version:\s*(\d+)\.(\d+)", smi_banner)
+    if m:
+        return (int(m.group(1)), int(m.group(2)))
+    return None
+
+
 def detect_nvidia_gpu() -> dict[str, Any] | None:
     """Detect primary NVIDIA GPU name, VRAM (GiB), and driver CUDA version via nvidia-smi."""
     nvidia_smi = shutil.which("nvidia-smi")
@@ -276,9 +284,7 @@ def detect_nvidia_gpu() -> dict[str, Any] | None:
             stderr=subprocess.DEVNULL,
             timeout=5,
         )
-        m = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", smi_banner)
-        if m:
-            cuda_version = (int(m.group(1)), int(m.group(2)))
+        cuda_version = parse_cuda_version_from_smi(smi_banner)
     except Exception:
         pass
 

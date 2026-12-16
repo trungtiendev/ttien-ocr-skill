@@ -39,6 +39,27 @@ Common `run` flags:
 - `--reasoning on` (for very hard layouts/handwriting; slower)
 - `--quant Q5_K_M` (temporarily use/download a specific quantization)
 
+### Batch Mode (Large Folders / Thousands of Files)
+Use `batch` instead of `run --recursive` when processing large nested archives (it preserves the subfolder tree so identical filenames in different folders never overwrite each other, resumes automatically across interruptions, restarts `llama-server` if unhealthy, and defaults to `--max-workers 1 --batch-size 4`):
+
+```bash
+# Preview file count without running OCR
+python "<skill_dir>/scripts/ocr.py" batch ./archive ./ocr_output --dry-run
+
+# Test first 10 files, lightweight Markdown-only output
+python "<skill_dir>/scripts/ocr.py" batch ./archive ./ocr_output --limit 10 --no-images --no-html --no-chunks
+
+# Full resumable batch (Ctrl+C safe; re-running skips completed files)
+python "<skill_dir>/scripts/ocr.py" batch ./archive ./ocr_output --no-images --stop-after
+
+# Retry only failed paths recorded in <output_dir>/_batch_failed.txt
+python "<skill_dir>/scripts/ocr.py" batch ./archive ./ocr_output --retry-failed
+```
+
+Batch tracking files written in `<output_dir>`:
+- `_batch_manifest.jsonl`: Per-file status, duration, and output path log
+- `_batch_failed.txt`: Relative paths of failed files for `--retry-failed`
+
 ## 2. Manage Quantizations
 
 ```bash

@@ -119,6 +119,29 @@ python skills/ttien-ocr-skill/scripts/ocr.py server status
 python skills/ttien-ocr-skill/scripts/ocr.py server stop
 ```
 
+### Xử lý hàng loạt thư mục lớn (hàng nghìn hồ sơ / PDF scan)
+
+Khi có thư mục chứa nhiều cấp thư mục con và hàng nghìn file (chạy **100% offline trên máy**, an toàn cho hồ sơ cá nhân nhạy cảm), hãy dùng lệnh `batch` thay cho `run --recursive`:
+
+- **Giữ nguyên cây thư mục con** (không bao giờ ghi đè dù các thư mục con có file trùng tên).
+- **Tự động Resume (tiếp tục dở dang):** File nào đã OCR xong sẽ tự động bỏ qua; nếu bấm `Ctrl+C` hoặc tắt máy giữa chừng, chạy lại đúng lệnh đó để tiếp tục.
+- **Tự hồi phục server:** Tự khởi động lại `llama-server` nếu gặp timeout/treo; mặc định `--max-workers 1 --batch-size 4` ổn định cho máy cá nhân.
+- **Theo dõi tiến độ & file lỗi:** Ghi `_batch_manifest.jsonl` và `_batch_failed.txt` kèm ETA.
+
+```bash
+# 1. Xem trước số lượng file cần chạy (không OCR)
+python skills/ttien-ocr-skill/scripts/ocr.py batch "D:/HoSo" "D:/KetQua" --dry-run
+
+# 2. Chạy thử 10 file đầu tiên, chỉ lấy Markdown cho nhẹ ổ cứng
+python skills/ttien-ocr-skill/scripts/ocr.py batch "D:/HoSo" "D:/KetQua" --limit 10 --no-images --no-html --no-chunks
+
+# 3. Chạy toàn bộ (có thể ngắt giữa chừng và chạy lại để resume), xong tự tắt server
+python skills/ttien-ocr-skill/scripts/ocr.py batch "D:/HoSo" "D:/KetQua" --no-images --stop-after
+
+# 4. Chạy lại riêng các file lỗi (nếu có)
+python skills/ttien-ocr-skill/scripts/ocr.py batch "D:/HoSo" "D:/KetQua" --retry-failed
+```
+
 ---
 
 ## 5. Dùng trong AI Agents (Claude Code, Codex, Antigravity, OpenCode)

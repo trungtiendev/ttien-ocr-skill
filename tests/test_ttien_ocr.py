@@ -170,3 +170,186 @@ def test_ocr_cli_parsing_and_command_builder(tmp_path):
     assert parser.parse_args(["switch", "Q5_K_M", "--restart"]).restart is True
     assert parser.parse_args(["server", "status"]).server_action == "status"
     assert parser.parse_args(["doctor"]).command == "doctor"
+
+
+def test_parse_cuda_version_from_smi():
+    classic = "| NVIDIA-SMI 560.94   Driver Version: 560.94   CUDA Version: 12.6 |"
+    umd = "| NVIDIA-SMI 617.42   KMD Version: 617.42   CUDA UMD Version: 13.4 |"
+    assert catalog.parse_cuda_version_from_smi(classic) == (12, 6)
+    assert catalog.parse_cuda_version_from_smi(umd) == (13, 4)
+    assert catalog.parse_cuda_version_from_smi("no cuda here") is None
+
+
+def test_discover_batch_files(tmp_path):
+    (tmp_path / ".hidden_dir").mkdir()
+    (tmp_path / ".hidden_dir" / "secret.pdf").write_bytes(b"pdf")
+    (tmp_path / ".dotfile.png").write_bytes(b"png")
+    (tmp_path / "notes.txt").write_text("ignore", encoding="utf-8")
+    (tmp_path / "b_root.JPG").write_bytes(b"jpg")
+    (tmp_path / "Chùa A").mkdir()
+    (tmp_path / "Chùa A" / "hồ sơ.pdf").write_bytes(b"pdf")
+    (tmp_path / "Chùa B").mkdir()
+    (tmp_path / "Chùa B" / "01.png").write_bytes(b"png")
+
+    rec = ocr.discover_batch_files(tmp_path, recursive=True)
+    assert [p.relative_to(tmp_path).as_posix() for p in rec] == [
+        "Chùa A/hồ sơ.pdf",
+        "Chùa B/01.png",
+        "b_root.JPG",
+    ]
+
+    non_rec = ocr.discover_batch_files(tmp_path, recursive=False)
+    assert [p.relative_to(tmp_path).as_posix() for p in non_rec] == ["b_root.JPG"]
+
+
+def test_find_stem_collisions_and_resolve_batch_output_target(tmp_path):
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    f1 = in_dir / "chua_a" / "hoso.pdf"
+    f2 = in_dir / "chua_b" / "hoso.pdf"
+    f3 = in_dir / "chua_a" / "hoso.jpg"
+    for f in (f1, f2, f3):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x")
+
+    files = [f1, f2, f3]
+    collisions = ocr.find_stem_collisions(in_dir, files)
+    assert (Path("chua_a"), "hoso") in collisions
+    assert (Path("chua_b"), "hoso") not in collisions
+
+    p1, md1, _ = ocr.resolve_batch_output_target(in_dir, f1, out_dir, collisions)
+    p2, md2, _ = ocr.resolve_batch_output_target(in_dir, f2, out_dir, collisions)
+    p3, md3, _ = ocr.resolve_batch_output_target(in_dir, f3, out_dir, collisions)
+
+    assert len({p1, p2, p3}) == 3
+    assert len({md1, md2, md3}) == 3
+    assert md1 == out_dir / "chua_a" / "hoso_pdf" / "hoso" / "hoso.md"
+    assert md3 == out_dir / "chua_a" / "hoso_jpg" / "hoso" / "hoso.md"
+    assert md2 == out_dir / "chua_b" / "hoso" / "hoso.md"
+
+
+def test_is_file_completed(tmp_path):
+    md = tmp_path / "doc.md"
+    meta = tmp_path / "doc_metadata.json"
+    assert ocr.is_file_completed(md, meta) is False
+    md.write_text("# hello", encoding="utf-8")
+    assert ocr.is_file_completed(md, meta) is False
+    meta.write_text("{}", encoding="utf-8")
+    assert ocr.is_file_completed(md, meta) is True
+
+
+def test_batch_parser_defaults_and_flags():
+    parser = ocr.build_parser()
+    ns = parser.parse_args(["batch", "./in", "./out"])
+    assert ns.command == "batch"
+    assert ns.batch_size == 4
+    assert ns.max_workers == 1
+    assert ns.file_timeout == 1800
+    assert ns.file_retries == 1
+    assert ns.no_recursive is False
+    assert ns.overwrite is False
+    assert ns.retry_failed is False
+    assert ns.dry_run is False
+
+    ns2 = parser.parse_args([
+        "batch", "./in", "./out", "--no-recursive", "--overwrite", "--retry-failed",
+        "--limit", "10", "--dry-run", "--no-images", "--no-html", "--no-chunks", "--stop-after",
+    ])
+    assert ns2.no_recursive is True
+    assert ns2.overwrite is True
+    assert ns2.retry_failed is True
+    assert ns2.limit == 10
+    assert ns2.dry_run is True
+    assert ns2.no_images is True
+    assert ns2.no_html is True
+    assert ns2.no_chunks is True
+    assert ns2.stop_after is True
+
+
+def test_cmd_batch_resume_limit_and_retry_failed(tmp_path, monkeypatch):
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    f_a = in_dir / "Chùa A" / "hoso.pdf"
+    f_b = in_dir / "Chùa B" / "hoso.pdf"
+    f_c = in_dir / "Chùa C" / "bad.png"
+    for f in (f_a, f_b, f_c):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"data")
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for name in ("chandra.exe", "llama-server.exe", "m.gguf", "mm.gguf"):
+        (fake_bin / name).write_bytes(b"x")
+
+    cfg_path = tmp_path / "config.env"
+    catalog.save_config(
+        {
+            "TTIEN_OCR_DATA_DIR": str(tmp_path),
+            "TTIEN_OCR_CHANDRA_BIN": str(fake_bin / "chandra.exe"),
+            "TTIEN_OCR_LLAMA_SERVER": str(fake_bin / "llama-server.exe"),
+            "TTIEN_OCR_MODELS_DIR": str(fake_bin),
+            "TTIEN_OCR_MODEL_PATH": str(fake_bin / "m.gguf"),
+            "TTIEN_OCR_MMPROJ_PATH": str(fake_bin / "mm.gguf"),
+            "TTIEN_OCR_QUANT": "Q4_K_M",
+            "TTIEN_OCR_MMPROJ": "f16",
+            "TTIEN_OCR_PORT": "8081",
+            "TTIEN_OCR_CTX": "32768",
+            "TTIEN_OCR_NGL": "99",
+        },
+        config_path=cfg_path,
+    )
+    monkeypatch.setenv("TTIEN_OCR_CONFIG", str(cfg_path))
+
+    monkeypatch.setattr(ocr, "ensure_server_running", lambda **kwargs: {"pid": 999})
+    monkeypatch.setattr(ocr, "check_server_health", lambda port, timeout=2.0: True)
+    monkeypatch.setattr(ocr, "stop_llama_server", lambda cfg, quiet_stdout=False: True)
+
+    fail_bad_png = True
+    called_inputs: list[str] = []
+
+    class FakeRes:
+        def __init__(self, returncode, stderr=""):
+            self.returncode = returncode
+            self.stdout = ""
+            self.stderr = stderr
+
+    def fake_run(cmd, **kwargs):
+        inp = Path(cmd[1])
+        out_parent = Path(cmd[2])
+        called_inputs.append(inp.name)
+        if fail_bad_png and inp.name == "bad.png":
+            return FakeRes(1, "simulated ocr error")
+        stem = inp.stem
+        target_dir = out_parent / stem
+        target_dir.mkdir(parents=True, exist_ok=True)
+        (target_dir / f"{stem}.md").write_text("ok", encoding="utf-8")
+        (target_dir / f"{stem}_metadata.json").write_text("{}", encoding="utf-8")
+        return FakeRes(0)
+
+    monkeypatch.setattr(ocr.subprocess, "run", fake_run)
+
+    # 1) --limit 1 processes only Chùa A/hoso.pdf
+    rc1 = ocr.main(["batch", str(in_dir), str(out_dir), "--limit", "1", "--file-retries", "0"])
+    assert rc1 == 0
+    assert called_inputs == ["hoso.pdf"]
+    assert (out_dir / "Chùa A" / "hoso" / "hoso.md").is_file()
+
+    # 2) Second run skips Chùa A/hoso.pdf, runs Chùa B/hoso.pdf (ok) and Chùa C/bad.png (fails)
+    called_inputs.clear()
+    rc2 = ocr.main(["batch", str(in_dir), str(out_dir), "--file-retries", "0"])
+    assert rc2 == 2
+    assert called_inputs == ["hoso.pdf", "bad.png"]
+    assert (out_dir / "Chùa B" / "hoso" / "hoso.md").is_file()
+    failed_txt = out_dir / "_batch_failed.txt"
+    assert failed_txt.read_text(encoding="utf-8").strip() == "Chùa C/bad.png"
+    manifest_lines = (out_dir / "_batch_manifest.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(manifest_lines) == 3
+
+    # 3) --retry-failed retries ONLY Chùa C/bad.png and clears _batch_failed.txt
+    called_inputs.clear()
+    fail_bad_png = False
+    rc3 = ocr.main(["batch", str(in_dir), str(out_dir), "--retry-failed", "--file-retries", "0"])
+    assert rc3 == 0
+    assert called_inputs == ["bad.png"]
+    assert (out_dir / "Chùa C" / "bad" / "bad.md").is_file()
+    assert not failed_txt.exists()
