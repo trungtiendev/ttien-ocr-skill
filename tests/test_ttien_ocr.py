@@ -13,6 +13,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import catalog  # noqa: E402
 import ocr  # noqa: E402
+import setup_env  # noqa: E402
 
 
 def test_quant_catalog_and_mmproj_completeness():
@@ -353,3 +354,120 @@ def test_cmd_batch_resume_limit_and_retry_failed(tmp_path, monkeypatch):
     assert called_inputs == ["bad.png"]
     assert (out_dir / "Chùa C" / "bad" / "bad.md").is_file()
     assert not failed_txt.exists()
+
+
+def test_find_git_repo_root(tmp_path):
+    repo = tmp_path / "repo"
+    nested = repo / "skills" / "ttien-ocr-skill" / "scripts"
+    nested.mkdir(parents=True)
+    (repo / ".git").mkdir()
+
+    assert ocr.find_git_repo_root(nested) == repo.resolve()
+
+    other = tmp_path / "other"
+    other.mkdir()
+    assert ocr.find_git_repo_root(other, fallback_dir=repo) == repo.resolve()
+    assert ocr.find_git_repo_root(other) is None
+
+
+def test_update_parser_defaults_and_flags():
+    parser = ocr.build_parser()
+    ns = parser.parse_args(["update"])
+    assert ns.command == "update"
+    assert ns.no_pull is False
+    assert ns.upgrade_deps is False
+    assert ns.upgrade_llama is False
+    assert ns.all is False
+    assert ns.backend == "auto"
+    assert ns.agents == "all"
+
+    ns2 = parser.parse_args([
+        "update", "--no-pull", "--upgrade-deps", "--upgrade-llama", "--all",
+        "--llama-build", "b13361", "--backend", "cuda", "--agents", "claude,codex",
+    ])
+    assert ns2.no_pull is True
+    assert ns2.upgrade_deps is True
+    assert ns2.upgrade_llama is True
+    assert ns2.all is True
+    assert ns2.llama_build == "b13361"
+    assert ns2.backend == "cuda"
+    assert ns2.agents == "claude,codex"
+
+
+def test_cmd_update_flow(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    skill_src = repo / "skills" / "ttien-ocr-skill"
+    skill_src.mkdir(parents=True)
+    (skill_src / "SKILL.md").write_text("---\nname: ttien-ocr-skill\n---\n", encoding="utf-8")
+    (repo / ".git").mkdir()
+
+    venv_py = repo / ".venv" / "Scripts" / "python.exe"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.write_bytes(b"py")
+
+    cfg_path = tmp_path / "config.env"
+    catalog.save_config(
+        {
+            "TTIEN_OCR_DATA_DIR": str(repo),
+            "TTIEN_OCR_VENV_PYTHON": str(venv_py),
+            "TTIEN_OCR_LLAMA_SERVER": str(repo / "tools" / "llama.cpp" / "llama-server.exe"),
+        },
+        config_path=cfg_path,
+    )
+    monkeypatch.setenv("TTIEN_OCR_CONFIG", str(cfg_path))
+    monkeypatch.setattr(ocr, "find_git_repo_root", lambda start, fallback_dir=None: repo)
+    monkeypatch.setattr(ocr.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "git" else None)
+
+    git_calls: list[list[str]] = []
+
+    class FakeProc:
+        def __init__(self, rc=0, stdout=""):
+            self.returncode = rc
+            self.stdout = stdout
+            self.stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        git_calls.append(list(cmd))
+        if "rev-parse" in cmd:
+            return FakeProc(0, "abc1234\n")
+        return FakeProc(0, "")
+
+    deps_calls: list[Path] = []
+    llama_calls: list[dict] = []
+    stop_calls: list[dict] = []
+    link_calls: list[tuple[str, Path | None]] = []
+
+    monkeypatch.setattr(ocr.subprocess, "run", fake_run)
+    monkeypatch.setattr(setup_env, "upgrade_venv_deps", lambda py: deps_calls.append(py))
+    monkeypatch.setattr(
+        setup_env,
+        "ensure_llama_server",
+        lambda **kwargs: llama_calls.append(kwargs) or (repo / "tools" / "llama.cpp" / "new-server.exe"),
+    )
+    monkeypatch.setattr(ocr, "stop_llama_server", lambda cfg: stop_calls.append(cfg) or True)
+    monkeypatch.setattr(
+        setup_env,
+        "install_skills_for_agents",
+        lambda agents_spec, src=None: link_calls.append((agents_spec, src)) or {"antigravity": "junction"},
+    )
+
+    # 1) Default update: git pull + link refresh only
+    assert ocr.main(["update"]) == 0
+    assert any("pull" in c and "--ff-only" in c for c in git_calls)
+    assert deps_calls == []
+    assert llama_calls == []
+    assert stop_calls == []
+    assert link_calls == [("all", skill_src.resolve())]
+
+    # 2) update --no-pull --all: skips git pull, upgrades deps, stops server, forces llama download, saves config
+    git_calls.clear()
+    link_calls.clear()
+    assert ocr.main(["update", "--no-pull", "--all", "--agents", "claude"]) == 0
+    assert git_calls == []
+    assert deps_calls == [venv_py]
+    assert len(stop_calls) == 1
+    assert len(llama_calls) == 1
+    assert llama_calls[0]["force_download"] is True
+    assert link_calls == [("claude", skill_src.resolve())]
+    updated_cfg = catalog.load_config(config_path=cfg_path)
+    assert updated_cfg["TTIEN_OCR_LLAMA_SERVER"].endswith("new-server.exe")

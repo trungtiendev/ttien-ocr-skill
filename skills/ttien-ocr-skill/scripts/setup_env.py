@@ -209,6 +209,25 @@ def ensure_venv_and_chandra(data_dir: Path) -> tuple[Path, Path]:
     return venv_python, chandra_bin
 
 
+def upgrade_venv_deps(venv_python: Path) -> None:
+    """Upgrade chandra-ocr and huggingface-hub inside an existing virtual environment."""
+    if not venv_python.exists():
+        raise FileNotFoundError(f"Virtual environment python not found: {venv_python}")
+    pkgs = ["chandra-ocr>=0.3.0", "huggingface-hub>=0.25.0"]
+    uv_bin = shutil.which("uv")
+    print(f"Upgrading Python packages ({', '.join(pkgs)}) in {venv_python.parent.parent} ...")
+    if uv_bin:
+        subprocess.run(
+            [uv_bin, "pip", "install", "--upgrade", "--python", str(venv_python), *pkgs],
+            check=True,
+        )
+    else:
+        subprocess.run(
+            [str(venv_python), "-m", "pip", "install", "--upgrade", *pkgs],
+            check=True,
+        )
+
+
 def _github_request(url: str) -> Any:
     headers = {
         "User-Agent": "ttien-ocr-skill/1.0",
@@ -314,6 +333,7 @@ def ensure_llama_server(
     backend: str = "auto",
     build_tag: str | None = None,
     reuse_llama_dir: Path | None = None,
+    force_download: bool = False,
 ) -> Path:
     """Ensure llama-server binary is available, downloading from GitHub if needed."""
     if reuse_llama_dir is not None:
@@ -327,7 +347,7 @@ def ensure_llama_server(
 
     llama_dir = data_dir / "tools" / "llama.cpp"
     existing = catalog.find_llama_server(llama_dir)
-    if existing and not build_tag:
+    if existing and not build_tag and not force_download:
         print(f"[2/4] Reusing installed llama-server at {existing}")
         return existing
 
@@ -494,7 +514,10 @@ def link_or_copy_skill(src: Path, dst: Path) -> str:
         return "copied"
 
 
-def install_skills_for_agents(agents_spec: str) -> dict[str, str]:
+def install_skills_for_agents(
+    agents_spec: str,
+    src: Path | None = None,
+) -> dict[str, str]:
     """Install ttien-ocr-skill for selected AI agents."""
     spec = agents_spec.strip().lower()
     if spec in ("none", "skip", ""):
@@ -511,11 +534,11 @@ def install_skills_for_agents(agents_spec: str) -> dict[str, str]:
                 f"Unknown agent(s): {', '.join(unknown)}. Valid: {', '.join(all_targets.keys())}, all, none"
             )
 
-    src = SCRIPT_DIR.parent.resolve()
+    skill_src = (src or SCRIPT_DIR.parent).resolve()
     results: dict[str, str] = {}
     for agent in selected:
         dst = all_targets[agent]
-        status = link_or_copy_skill(src, dst)
+        status = link_or_copy_skill(skill_src, dst)
         results[agent] = f"{status} -> {dst}"
     return results
 

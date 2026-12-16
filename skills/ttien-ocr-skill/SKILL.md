@@ -75,11 +75,15 @@ python "<skill_dir>/scripts/ocr.py" download Q8_0
 
 See [references/quantizations.md](./references/quantizations.md) for the full 14-quantization size and VRAM/RAM table.
 
-## 3. Server & Environment Health
+## 3. Server, Updates & Environment Health
 
 ```bash
 # Verify config, binaries, model files, and endpoint health
 python "<skill_dir>/scripts/ocr.py" doctor
+
+# Update skill code + refresh AI agent links (add --upgrade-deps / --upgrade-llama / --all)
+python "<skill_dir>/scripts/ocr.py" update
+python "<skill_dir>/scripts/ocr.py" update --all
 
 # Manage background llama-server manually
 python "<skill_dir>/scripts/ocr.py" server status

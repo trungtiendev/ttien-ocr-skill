@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import signal
 import subprocess
 import sys
@@ -22,7 +23,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import catalog  # noqa: E402
 import setup_env  # noqa: E402
 
-SUBCOMMANDS = {"run", "batch", "models", "download", "switch", "server", "doctor"}
+SUBCOMMANDS = {"run", "batch", "models", "download", "switch", "server", "doctor", "update"}
 
 SUPPORTED_EXTENSIONS = {
     ".pdf",
@@ -1031,6 +1032,132 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     return 0
 
 
+def find_git_repo_root(start: Path, fallback_dir: Path | None = None) -> Path | None:
+    """Walk up from start (max 4 parents) looking for a .git directory/file."""
+    resolved = start.expanduser().resolve()
+    candidates = [resolved, *list(resolved.parents)[:4]]
+    for cand in candidates:
+        if (cand / ".git").exists():
+            return cand
+    if fallback_dir is not None:
+        fb = fallback_dir.expanduser().resolve()
+        if (fb / ".git").exists():
+            return fb
+    return None
+
+
+def _git_short_head(git_bin: str, repo_root: Path) -> str:
+    res = subprocess.run(
+        [git_bin, "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.stdout.strip() if res.returncode == 0 else "unknown"
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    cfg = catalog.load_config()
+    data_dir = Path(cfg.get("TTIEN_OCR_DATA_DIR") or (Path.home() / ".ttien-ocr")).expanduser().resolve()
+    repo_root = find_git_repo_root(SCRIPT_DIR.parent.resolve(), fallback_dir=data_dir)
+
+    print("== ttien-ocr Update ==")
+
+    # Step A: Pull latest skill code
+    if not args.no_pull:
+        git_bin = shutil.which("git")
+        npx_bin = shutil.which("npx")
+        if repo_root is not None and git_bin:
+            before_sha = _git_short_head(git_bin, repo_root)
+            dirty = subprocess.run(
+                [git_bin, "-C", str(repo_root), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if dirty.stdout.strip():
+                print(
+                    f"[ttien-ocr] Warning: uncommitted local changes detected in {repo_root}",
+                    file=sys.stderr,
+                )
+            print(f"[1/4] Pulling latest skill code in {repo_root} (current: {before_sha}) ...")
+            pull_res = subprocess.run(
+                [git_bin, "-C", str(repo_root), "pull", "--ff-only"],
+                check=False,
+            )
+            if pull_res.returncode != 0:
+                raise RuntimeError(
+                    f"`git pull --ff-only` failed in {repo_root}. "
+                    "Commit or stash local edits, or pass `--no-pull`."
+                )
+            after_sha = _git_short_head(git_bin, repo_root)
+            if before_sha == after_sha:
+                print(f"      Code already up to date ({after_sha}).")
+            else:
+                print(f"      Updated code: {before_sha} -> {after_sha}")
+        elif npx_bin:
+            print("[1/4] No git repo found; running `npx skills update` ...")
+            subprocess.run([npx_bin, "skills", "update"], check=False)
+        else:
+            print("[1/4] Skipping code pull (no .git checkout or npx found).")
+    else:
+        print("[1/4] Skipping code pull (--no-pull).")
+
+    # Step B: Upgrade Python dependencies
+    if args.upgrade_deps or args.all:
+        venv_python = (
+            Path(cfg["TTIEN_OCR_VENV_PYTHON"])
+            if cfg.get("TTIEN_OCR_VENV_PYTHON")
+            else setup_env.get_venv_python(data_dir / ".venv")
+        )
+        if not venv_python.is_file():
+            setup_script = SCRIPT_DIR / "setup_env.py"
+            raise RuntimeError(
+                f"Virtual environment python not found at {venv_python}. "
+                f"Run setup first:\n  python \"{setup_script}\""
+            )
+        print("[2/4] Upgrading Python dependencies ...")
+        setup_env.upgrade_venv_deps(venv_python)
+    else:
+        print("[2/4] Skipping Python dependency upgrade (pass --upgrade-deps or --all to include).")
+
+    # Step C: Upgrade llama.cpp
+    if args.upgrade_llama or args.all:
+        print("[3/4] Upgrading llama.cpp binary ...")
+        stop_llama_server(cfg)
+        hw = catalog.detect_hardware()
+        server_path = setup_env.ensure_llama_server(
+            data_dir=data_dir,
+            hw=hw,
+            backend=args.backend,
+            build_tag=args.llama_build,
+            force_download=True,
+        )
+        if cfg or catalog.get_config_path().is_file():
+            cfg["TTIEN_OCR_LLAMA_SERVER"] = str(server_path)
+            saved = catalog.save_config(cfg)
+            print(f"      Updated TTIEN_OCR_LLAMA_SERVER in {saved}")
+    else:
+        print("[3/4] Skipping llama.cpp upgrade (pass --upgrade-llama or --all to include).")
+
+    # Step D: Refresh AI agent skill links
+    if repo_root is not None and (repo_root / "skills" / "ttien-ocr-skill" / "SKILL.md").is_file():
+        skill_src = (repo_root / "skills" / "ttien-ocr-skill").resolve()
+    else:
+        skill_src = SCRIPT_DIR.parent.resolve()
+
+    print(f"[4/4] Refreshing AI agent skill links from {skill_src} ...")
+    linked = setup_env.install_skills_for_agents(args.agents, src=skill_src)
+    if linked:
+        for agent, detail in linked.items():
+            print(f"      [{agent}] {detail}")
+    else:
+        print("      Skipped agent skill linking (--agents none).")
+
+    print("\nUpdate complete.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ocr.py",
@@ -1118,6 +1245,29 @@ def build_parser() -> argparse.ArgumentParser:
     # doctor
     sub.add_parser("doctor", help="Check installation, active model files, and server health.")
 
+    # update
+    p_upd = sub.add_parser(
+        "update",
+        help="Pull latest skill code, refresh AI agent links, and optionally upgrade deps/llama.cpp.",
+    )
+    p_upd.add_argument("--no-pull", action="store_true", help="Skip `git pull --ff-only`.")
+    p_upd.add_argument("--upgrade-deps", action="store_true", help="Upgrade chandra-ocr & huggingface-hub in .venv.")
+    p_upd.add_argument("--upgrade-llama", action="store_true", help="Stop server and download latest llama.cpp.")
+    p_upd.add_argument("--all", action="store_true", help="Upgrade both Python dependencies and llama.cpp.")
+    p_upd.add_argument("--llama-build", type=str, default=None, help="Optional llama.cpp build tag pin (e.g. b13361).")
+    p_upd.add_argument(
+        "--backend",
+        choices=["auto", "cuda", "vulkan", "metal", "cpu"],
+        default="auto",
+        help="llama.cpp backend when using --upgrade-llama (default: auto).",
+    )
+    p_upd.add_argument(
+        "--agents",
+        type=str,
+        default="all",
+        help="Comma-separated agents to refresh: antigravity,claude,codex,opencode or 'all'/'none' (default: all).",
+    )
+
     return parser
 
 
@@ -1153,6 +1303,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_server(parsed)
         if parsed.command == "doctor":
             return cmd_doctor(parsed)
+        if parsed.command == "update":
+            return cmd_update(parsed)
     except Exception as exc:
         print(f"[ttien-ocr] Error: {exc}", file=sys.stderr)
         return 1

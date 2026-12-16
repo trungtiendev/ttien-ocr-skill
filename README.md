@@ -142,6 +142,24 @@ python skills/ttien-ocr-skill/scripts/ocr.py batch "D:/HoSo" "D:/KetQua" --no-im
 python skills/ttien-ocr-skill/scripts/ocr.py batch "D:/HoSo" "D:/KetQua" --retry-failed
 ```
 
+### Cập nhật skill trên máy đã cài
+
+```powershell
+# Windows: kéo code mới từ GitHub + làm mới liên kết skill cho cả 4 AI Agent
+.\update.ps1
+
+# Cập nhật luôn gói Python (chandra-ocr, huggingface-hub) và bản llama.cpp mới nhất
+.\update.ps1 --all
+```
+
+```bash
+# macOS / Linux
+./update.sh
+./update.sh --upgrade-deps --upgrade-llama
+```
+
+Hoặc gọi trực tiếp từ bất kỳ thư mục nào qua `ocr.py update [--upgrade-deps] [--upgrade-llama] [--all]`.
+
 ---
 
 ## 5. Dùng trong AI Agents (Claude Code, Codex, Antigravity, OpenCode)
