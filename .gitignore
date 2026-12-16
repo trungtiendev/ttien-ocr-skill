@@ -1,0 +1,15 @@
+.venv/
+venv/
+tools/
+models/
+output/
+*.gguf
+*.part
+*.log
+*.pid
+llama-server.state.json
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db

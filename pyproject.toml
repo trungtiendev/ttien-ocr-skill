@@ -1,0 +1,19 @@
+[project]
+name = "ttien-ocr-skill"
+version = "0.1.0"
+description = "Cross-platform Chandra OCR 2 local GGUF runner and AI Agent Skill (Claude Code, Codex, Antigravity, OpenCode)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "chandra-ocr>=0.3.0",
+    "huggingface-hub>=0.25.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
