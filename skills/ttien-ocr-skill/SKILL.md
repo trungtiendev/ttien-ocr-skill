@@ -4,14 +4,45 @@ description: >-
   Run local offline OCR on PDFs and images (scans, complex tables, LaTeX math,
   forms with checkboxes, handwriting, Vietnamese and 90+ languages) into structured
   Markdown, HTML, and JSON layout chunks using Chandra OCR 2 and local llama.cpp
-  GGUF models, and manage or switch HuggingFace quantization levels.
+  GGUF models, optionally export structured Word (.docx) documents via the bundled
+  docx skill, and manage or switch HuggingFace quantization levels.
 ---
 
 # ttien-ocr-skill (Local Chandra OCR 2 + HuggingFace GGUF)
 
-Converts PDFs and images (`png`, `jpg`, `webp`, `tiff`, `bmp`, `avif`) locally using `chandra-ocr` backed by `llama-server` and quantized Chandra OCR 2 GGUF models downloaded from HuggingFace (`prithivMLmods/chandra-ocr-2-GGUF`).
+Converts PDFs and images (`png`, `jpg`, `webp`, `tiff`, `bmp`, `avif`) locally using `chandra-ocr` backed by `llama-server` and quantized Chandra OCR 2 GGUF models downloaded from HuggingFace (`prithivMLmods/chandra-ocr-2-GGUF`), with integrated structured Word (`.docx`) generation via the bundled `docx` skill (`<skill_dir>/docx/DOCX_SKILL.md`).
 
 Resolve `<skill_dir>` to the directory containing this `SKILL.md`, and run commands with `python "<skill_dir>/scripts/ocr.py" ...` (uses only Python stdlib and auto-starts/manages the local `llama-server`).
+
+## 0. Mandatory Interactive Prompt: Structured Word (.docx) Export
+
+Whenever a user uses `ttien-ocr-skill` to OCR a document or folder:
+
+1. **Check whether the user already specified `.docx` preference** (e.g., explicitly asked to create a `.docx` file or explicitly asked for Markdown/HTML/JSON only).
+2. **If NOT already stated, ALWAYS ask the user first** in their language before or when starting OCR:
+   - Vietnamese example: *"Bạn có muốn tôi tạo thêm file Word (`.docx`) trình bày có cấu trúc từ kết quả OCR này không?"*
+   - English example: *"Would you like me to also generate a structured Word (`.docx`) file from this OCR output?"*
+   - For large `batch` folders, also clarify whether they want per-file `.docx` files, a single consolidated summary `.docx`, or Markdown/OCR output only first.
+3. **If the user says No:** run OCR normally (`run` or `batch`) and return the OCR output without generating `.docx`.
+4. **If the user says Yes (or requested `.docx` upfront):**
+   1. Run OCR with `python "<skill_dir>/scripts/ocr.py" ...` (prefer saving to an output directory without `--no-images` when diagrams, stamps, or figures should be embedded into the `.docx`).
+   2. **Read `<skill_dir>/docx/DOCX_SKILL.md` in full** and follow every `docx-js` rule and gotcha:
+      - A4 page size by default (or US Letter if appropriate).
+      - Dual table widths (`columnWidths` on table + `width` on every cell, both in `WidthType.DXA`).
+      - Table shading using `ShadingType.CLEAR` (never `SOLID`).
+      - Proper `numbering` bullets (never literal `•`), `ImageRun` with explicit `type`, `PageBreak` inside `Paragraph`, no `\n` inside runs (use separate `Paragraph`s).
+      - Explicit heading styles (`title`, `heading1`, `heading2`, ...) with `font`, `before`/`after` spacing, and `keepNext: true`; `PositionalTab` for dot-leaders/right alignment.
+      - Clean Vietnamese Unicode font (`Times New Roman` or `Arial`) with appropriate headers/footers and page numbers.
+   3. Execute the generated Node.js `docx-js` script with:
+      ```bash
+      python "<skill_dir>/scripts/ocr.py" docx-run <build_docx.js>
+      ```
+   4. Validate OOXML schema conformance and strip ZIP directory entries (mandatory):
+      ```bash
+      python "<skill_dir>/scripts/ocr.py" docx-check <output.docx>
+      ```
+      Confirm it reports `All validations PASSED!`.
+   5. If LibreOffice (`soffice`) and `pdftoppm` are installed, optionally render `<output.docx>` to PDF and JPG pages to visually inspect layout; if unavailable, the `docx-check` XSD validation pass is still mandatory.
 
 ## 1. Run OCR
 

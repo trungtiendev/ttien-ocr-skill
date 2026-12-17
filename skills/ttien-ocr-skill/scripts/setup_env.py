@@ -25,6 +25,13 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import catalog  # noqa: E402
 
+VENV_PACKAGES = [
+    "chandra-ocr>=0.3.0",
+    "huggingface-hub>=0.25.0",
+    "defusedxml>=0.7.1",
+    "lxml>=5.0.0",
+]
+
 
 def configure_utf8_stdio() -> None:
     """Ensure stdout/stderr never crash on Unicode/Vietnamese output on Windows."""
@@ -148,8 +155,31 @@ def choose_quant_interactive(
     return chosen_quant, default_mm
 
 
+def _install_venv_packages(venv_python: Path, pkgs: list[str], upgrade: bool = False) -> None:
+    """Install or upgrade packages inside an existing virtual environment."""
+    if not pkgs:
+        return
+    uv_bin = shutil.which("uv")
+    cmd_args = ["install", *(["--upgrade"] if upgrade else [])]
+    if uv_bin:
+        subprocess.run(
+            [uv_bin, "pip", *cmd_args, "--python", str(venv_python), *pkgs],
+            check=True,
+        )
+    else:
+        if not upgrade:
+            subprocess.run(
+                [str(venv_python), "-m", "pip", "install", "--upgrade", "pip"],
+                check=True,
+            )
+        subprocess.run(
+            [str(venv_python), "-m", "pip", *cmd_args, *pkgs],
+            check=True,
+        )
+
+
 def ensure_venv_and_chandra(data_dir: Path) -> tuple[Path, Path]:
-    """Create .venv inside data_dir and install chandra-ocr + huggingface-hub."""
+    """Create .venv inside data_dir and install chandra-ocr + supporting packages."""
     venv_dir = data_dir / ".venv"
     venv_python = get_venv_python(venv_dir)
     chandra_bin = get_venv_chandra(venv_dir)
@@ -167,41 +197,32 @@ def ensure_venv_and_chandra(data_dir: Path) -> tuple[Path, Path]:
         print(f"[1/4] Reusing existing virtual environment at {venv_dir}")
 
     if not chandra_bin.exists():
-        print("      Installing chandra-ocr and huggingface-hub ...")
-        pkgs = ["chandra-ocr>=0.3.0", "huggingface-hub>=0.25.0"]
-        if uv_bin:
-            subprocess.run(
-                [uv_bin, "pip", "install", "--python", str(venv_python), *pkgs],
-                check=True,
-            )
-        else:
-            subprocess.run(
-                [str(venv_python), "-m", "pip", "install", "--upgrade", "pip"],
-                check=True,
-            )
-            subprocess.run(
-                [str(venv_python), "-m", "pip", "install", *pkgs],
-                check=True,
-            )
+        print("      Installing chandra-ocr, huggingface-hub, defusedxml, and lxml ...")
+        _install_venv_packages(venv_python, VENV_PACKAGES, upgrade=False)
     else:
-        # Ensure huggingface-hub is available even if chandra was pre-installed
-        check_hf = subprocess.run(
-            [str(venv_python), "-c", "import huggingface_hub"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        # Ensure supporting packages (huggingface-hub, defusedxml, lxml) are available
+        probe = subprocess.run(
+            [
+                str(venv_python),
+                "-c",
+                (
+                    "import importlib.util as u; "
+                    "mods = {'huggingface_hub': 'huggingface-hub>=0.25.0', "
+                    "'defusedxml': 'defusedxml>=0.7.1', 'lxml': 'lxml>=5.0.0'}; "
+                    "missing = [pkg for mod, pkg in mods.items() if u.find_spec(mod) is None]; "
+                    "print('\\n'.join(missing))"
+                ),
+            ],
+            capture_output=True,
+            text=True,
             check=False,
         )
-        if check_hf.returncode != 0:
-            if uv_bin:
-                subprocess.run(
-                    [uv_bin, "pip", "install", "--python", str(venv_python), "huggingface-hub>=0.25.0"],
-                    check=True,
-                )
-            else:
-                subprocess.run(
-                    [str(venv_python), "-m", "pip", "install", "huggingface-hub>=0.25.0"],
-                    check=True,
-                )
+        missing_pkgs = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
+        if probe.returncode != 0:
+            missing_pkgs = ["huggingface-hub>=0.25.0", "defusedxml>=0.7.1", "lxml>=5.0.0"]
+        if missing_pkgs:
+            print(f"      Installing missing venv dependencies: {', '.join(missing_pkgs)} ...")
+            _install_venv_packages(venv_python, missing_pkgs, upgrade=False)
 
     if not chandra_bin.exists():
         raise RuntimeError(f"Expected chandra executable not found at {chandra_bin}")
@@ -210,22 +231,11 @@ def ensure_venv_and_chandra(data_dir: Path) -> tuple[Path, Path]:
 
 
 def upgrade_venv_deps(venv_python: Path) -> None:
-    """Upgrade chandra-ocr and huggingface-hub inside an existing virtual environment."""
+    """Upgrade chandra-ocr and supporting packages inside an existing virtual environment."""
     if not venv_python.exists():
         raise FileNotFoundError(f"Virtual environment python not found: {venv_python}")
-    pkgs = ["chandra-ocr>=0.3.0", "huggingface-hub>=0.25.0"]
-    uv_bin = shutil.which("uv")
-    print(f"Upgrading Python packages ({', '.join(pkgs)}) in {venv_python.parent.parent} ...")
-    if uv_bin:
-        subprocess.run(
-            [uv_bin, "pip", "install", "--upgrade", "--python", str(venv_python), *pkgs],
-            check=True,
-        )
-    else:
-        subprocess.run(
-            [str(venv_python), "-m", "pip", "install", "--upgrade", *pkgs],
-            check=True,
-        )
+    print(f"Upgrading Python packages ({', '.join(VENV_PACKAGES)}) in {venv_python.parent.parent} ...")
+    _install_venv_packages(venv_python, VENV_PACKAGES, upgrade=True)
 
 
 def _github_request(url: str) -> Any:
@@ -543,6 +553,39 @@ def install_skills_for_agents(
     return results
 
 
+def ensure_docx_js(data_dir: Path, upgrade: bool = False) -> Path | None:
+    """Install or upgrade the npm `docx` package inside data_dir/tools/docx-js."""
+    docx_dir = data_dir / "tools" / "docx-js"
+    node_modules = docx_dir / "node_modules"
+    marker = node_modules / "docx" / "package.json"
+    if marker.is_file() and not upgrade:
+        return node_modules
+
+    npm_bin = (shutil.which("npm.cmd") if is_windows() else None) or shutil.which("npm")
+    if not npm_bin:
+        print(
+            "[ttien-ocr] Warning: npm not found. Node.js/npm is required for structured .docx generation.",
+            file=sys.stderr,
+        )
+        return None
+
+    docx_dir.mkdir(parents=True, exist_ok=True)
+    pkg_json = docx_dir / "package.json"
+    if not pkg_json.is_file():
+        pkg_json.write_text('{"name": "ttien-ocr-docx-runtime", "private": true}\n', encoding="utf-8")
+
+    pkg_spec = "docx@latest" if upgrade else "docx"
+    print(f"      Installing/updating npm package `{pkg_spec}` in {docx_dir} ...")
+    subprocess.run(
+        [npm_bin, "install", "--no-audit", "--no-fund", pkg_spec],
+        cwd=str(docx_dir),
+        check=True,
+    )
+    if not marker.is_file():
+        raise RuntimeError(f"npm install succeeded but {marker} was not created.")
+    return node_modules
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="setup_env.py",
@@ -599,6 +642,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--skip-venv", action="store_true", help="Skip creating .venv and installing chandra-ocr.")
     parser.add_argument("--skip-llama", action="store_true", help="Skip downloading llama.cpp.")
     parser.add_argument("--skip-model", action="store_true", help="Skip downloading GGUF model files.")
+    parser.add_argument("--skip-docx", action="store_true", help="Skip installing npm docx package for Word export.")
     parser.add_argument("--skip-skill", action="store_true", help="Skip linking skill into AI agent directories.")
     parser.add_argument("-y", "--non-interactive", action="store_true", help="Do not prompt; pick auto recommendations.")
     return parser.parse_args(argv)
@@ -681,6 +725,22 @@ def main(argv: list[str] | None = None, default_data_dir: Path | None = None) ->
             venv_python=venv_python,
         )
 
+    # Step 3b: Optional npm docx runtime for structured Word export
+    docx_node_modules: Path | None = None
+    if args.skip_docx:
+        prev_nm = existing_cfg.get("TTIEN_OCR_DOCX_NODE_MODULES", "").strip()
+        if prev_nm:
+            docx_node_modules = Path(prev_nm)
+    else:
+        try:
+            docx_node_modules = ensure_docx_js(data_dir)
+        except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
+            print(
+                f"[ttien-ocr] Warning: could not install npm docx runtime ({exc}). "
+                "OCR setup continues; .docx export can retry installation later via `ocr.py docx-run`.",
+                file=sys.stderr,
+            )
+
     # Step 4: Save config + link skill
     cfg_values = {
         "TTIEN_OCR_DATA_DIR": str(data_dir),
@@ -701,6 +761,8 @@ def main(argv: list[str] | None = None, default_data_dir: Path | None = None) ->
         "VLLM_MODEL_NAME": catalog.DEFAULT_MODEL_ALIAS,
         "VLLM_API_KEY": "EMPTY",
     }
+    if docx_node_modules is not None:
+        cfg_values["TTIEN_OCR_DOCX_NODE_MODULES"] = str(docx_node_modules)
     cfg_path = catalog.save_config(cfg_values)
     print(f"[4/4] Saved config to {cfg_path}")
 

@@ -23,7 +23,18 @@ if str(SCRIPT_DIR) not in sys.path:
 import catalog  # noqa: E402
 import setup_env  # noqa: E402
 
-SUBCOMMANDS = {"run", "batch", "models", "download", "switch", "server", "doctor", "update"}
+SUBCOMMANDS = {
+    "run",
+    "batch",
+    "models",
+    "download",
+    "switch",
+    "server",
+    "doctor",
+    "update",
+    "docx-run",
+    "docx-check",
+}
 
 SUPPORTED_EXTENSIONS = {
     ".pdf",
@@ -994,6 +1005,139 @@ def cmd_server(args: argparse.Namespace) -> int:
     raise ValueError(f"Unknown server action: {action}")
 
 
+def _get_docx_skill_dir() -> Path:
+    return (SCRIPT_DIR.parent / "docx").resolve()
+
+
+def _resolve_venv_python(cfg: dict[str, str], data_dir: Path) -> Path:
+    cfg_py = cfg.get("TTIEN_OCR_VENV_PYTHON", "").strip()
+    if cfg_py and Path(cfg_py).is_file():
+        return Path(cfg_py)
+    default_py = setup_env.get_venv_python(data_dir / ".venv")
+    if default_py.is_file():
+        return default_py
+    return Path(sys.executable)
+
+
+def _resolve_docx_node_modules(cfg: dict[str, str], data_dir: Path) -> Path:
+    cfg_nm = cfg.get("TTIEN_OCR_DOCX_NODE_MODULES", "").strip()
+    if cfg_nm:
+        return Path(cfg_nm).expanduser().resolve()
+    return (data_dir / "tools" / "docx-js" / "node_modules").resolve()
+
+
+def cmd_docx_run(args: argparse.Namespace) -> int:
+    script_path = Path(args.script_path).expanduser().resolve()
+    if not script_path.is_file():
+        raise FileNotFoundError(f"DOCX build script not found: {script_path}")
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        raise RuntimeError(
+            "Node.js is required to generate .docx files (`node` not found in PATH). "
+            "Install Node.js LTS from https://nodejs.org/ and retry."
+        )
+
+    cfg_path = catalog.get_config_path()
+    cfg = catalog.load_config(cfg_path)
+    data_dir = Path(cfg.get("TTIEN_OCR_DATA_DIR") or (Path.home() / ".ttien-ocr")).expanduser().resolve()
+    node_modules = _resolve_docx_node_modules(cfg, data_dir)
+    marker = node_modules / "docx" / "package.json"
+
+    if not marker.is_file():
+        installed_nm = setup_env.ensure_docx_js(data_dir)
+        if installed_nm is None:
+            raise RuntimeError(
+                "Could not locate or install npm package `docx` (npm not found). "
+                "Install Node.js/npm from https://nodejs.org/ and retry."
+            )
+        node_modules = installed_nm.resolve()
+
+    if cfg_path.is_file() and cfg.get("TTIEN_OCR_DOCX_NODE_MODULES") != str(node_modules):
+        cfg["TTIEN_OCR_DOCX_NODE_MODULES"] = str(node_modules)
+        catalog.save_config(cfg, cfg_path)
+
+    env = os.environ.copy()
+    existing_node_path = env.get("NODE_PATH", "").strip()
+    env["NODE_PATH"] = (
+        f"{node_modules}{os.pathsep}{existing_node_path}"
+        if existing_node_path
+        else str(node_modules)
+    )
+    res = subprocess.run([node_bin, str(script_path), *args.script_args], env=env, check=False)
+    return res.returncode
+
+
+def cmd_docx_check(args: argparse.Namespace) -> int:
+    docx_path = Path(args.docx_path).expanduser().resolve()
+    if not docx_path.exists():
+        raise FileNotFoundError(f"DOCX path not found: {docx_path}")
+
+    validate_py = _get_docx_skill_dir() / "scripts" / "office" / "validate.py"
+    if not validate_py.is_file():
+        raise FileNotFoundError(f"Bundled OOXML validator not found: {validate_py}")
+
+    cfg = catalog.load_config()
+    data_dir = Path(cfg.get("TTIEN_OCR_DATA_DIR") or (Path.home() / ".ttien-ocr")).expanduser().resolve()
+    venv_python = _resolve_venv_python(cfg, data_dir)
+
+    cmd = [str(venv_python), str(validate_py), str(docx_path)]
+    if not args.no_repair:
+        cmd.append("--auto-repair")
+    if args.original:
+        cmd.extend(["--original", str(Path(args.original).expanduser().resolve())])
+    if args.author is not None:
+        cmd.extend(["--author", args.author])
+    if args.verbose:
+        cmd.append("--verbose")
+
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    res = subprocess.run(cmd, env=env, check=False)
+    return res.returncode
+
+
+def _print_docx_doctor_checks(cfg: dict[str, str]) -> None:
+    data_dir = Path(cfg.get("TTIEN_OCR_DATA_DIR") or (Path.home() / ".ttien-ocr")).expanduser().resolve()
+    docx_dir = _get_docx_skill_dir()
+    docx_skill_md = docx_dir / "DOCX_SKILL.md"
+    validate_py = docx_dir / "scripts" / "office" / "validate.py"
+    skill_ok = docx_skill_md.is_file() and validate_py.is_file()
+
+    node_bin = shutil.which("node")
+    node_modules = _resolve_docx_node_modules(cfg, data_dir)
+    docx_npm_ok = (node_modules / "docx" / "package.json").is_file()
+
+    venv_python = _resolve_venv_python(cfg, data_dir)
+    validator_deps_ok = False
+    if venv_python.is_file():
+        probe = subprocess.run(
+            [str(venv_python), "-c", "import defusedxml, lxml"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        validator_deps_ok = probe.returncode == 0
+
+    soffice_bin = shutil.which("soffice")
+    pdftoppm_bin = shutil.which("pdftoppm")
+
+    print("\n== DOCX Integration Check ==")
+    print(f"  [{'OK' if skill_ok else 'MISSING':<13}] {'DOCX skill':<15}: {docx_skill_md}")
+    print(f"  [{'OK' if node_bin else 'MISSING':<13}] {'Node.js':<15}: {node_bin or '<not in PATH>'}")
+    print(
+        f"  [{'OK' if docx_npm_ok else 'NOT INSTALLED':<13}] {'docx npm':<15}: "
+        f"{node_modules / 'docx' if docx_npm_ok else str(node_modules / 'docx') + ' (auto-installs on docx-run)'}"
+    )
+    print(
+        f"  [{'OK' if validator_deps_ok else 'MISSING':<13}] {'Validator deps':<15}: "
+        f"{'defusedxml + lxml ready' if validator_deps_ok else 'run `ocr.py update --no-pull --upgrade-deps`'}"
+    )
+    print(f"  [{'OK' if soffice_bin else 'OPTIONAL':<13}] {'LibreOffice':<15}: {soffice_bin or 'not installed (optional PDF/image render)'}")
+    print(f"  [{'OK' if pdftoppm_bin else 'OPTIONAL':<13}] {'pdftoppm':<15}: {pdftoppm_bin or 'not installed (optional PDF page render)'}")
+
+
 def cmd_doctor(_args: argparse.Namespace) -> int:
     cfg_path = catalog.get_config_path()
     cfg = catalog.load_config(cfg_path)
@@ -1019,6 +1163,8 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     port = int(cfg.get("TTIEN_OCR_PORT", str(catalog.DEFAULT_PORT)))
     healthy = check_server_health(port, timeout=1.5)
     print(f"  [{'READY' if healthy else 'STOPPED':<7}] {'Server':<14}: http://127.0.0.1:{port}/v1 (auto-starts on `run`)")
+
+    _print_docx_doctor_checks(cfg)
 
     if not all_ok:
         setup_script = SCRIPT_DIR / "setup_env.py"
@@ -1118,6 +1264,16 @@ def cmd_update(args: argparse.Namespace) -> int:
             )
         print("[2/4] Upgrading Python dependencies ...")
         setup_env.upgrade_venv_deps(venv_python)
+        try:
+            docx_nm = setup_env.ensure_docx_js(data_dir, upgrade=True)
+            if docx_nm is not None and (cfg or catalog.get_config_path().is_file()):
+                cfg["TTIEN_OCR_DOCX_NODE_MODULES"] = str(docx_nm)
+                catalog.save_config(cfg)
+        except (subprocess.CalledProcessError, OSError, RuntimeError) as exc:
+            print(
+                f"[ttien-ocr] Warning: could not upgrade npm docx runtime ({exc}).",
+                file=sys.stderr,
+            )
     else:
         print("[2/4] Skipping Python dependency upgrade (pass --upgrade-deps or --all to include).")
 
@@ -1268,6 +1424,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated agents to refresh: antigravity,claude,codex,opencode or 'all'/'none' (default: all).",
     )
 
+    # docx-run
+    p_drun = sub.add_parser(
+        "docx-run",
+        help="Execute a Node.js docx-js script with NODE_PATH configured for the managed docx package.",
+    )
+    p_drun.add_argument("script_path", help="Path to the .js script that builds a .docx file.")
+    p_drun.add_argument("script_args", nargs=argparse.REMAINDER, help="Optional arguments passed to the Node script.")
+
+    # docx-check
+    p_dchk = sub.add_parser(
+        "docx-check",
+        help="Validate OOXML schema and strip ZIP directory entries on a .docx file.",
+    )
+    p_dchk.add_argument("docx_path", help="Path to the .docx file or unpacked OOXML directory.")
+    p_dchk.add_argument("--original", default=None, help="Optional original .docx for diff/redlining checks.")
+    p_dchk.add_argument("--author", default=None, help="Tracked-change author check (requires --original).")
+    p_dchk.add_argument("--no-repair", action="store_true", help="Do not pass --auto-repair to validate.py.")
+    p_dchk.add_argument("-v", "--verbose", action="store_true", help="Enable verbose validator output.")
+
     return parser
 
 
@@ -1305,6 +1480,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_doctor(parsed)
         if parsed.command == "update":
             return cmd_update(parsed)
+        if parsed.command == "docx-run":
+            return cmd_docx_run(parsed)
+        if parsed.command == "docx-check":
+            return cmd_docx_check(parsed)
     except Exception as exc:
         print(f"[ttien-ocr] Error: {exc}", file=sys.stderr)
         return 1

@@ -433,12 +433,18 @@ def test_cmd_update_flow(tmp_path, monkeypatch):
         return FakeProc(0, "")
 
     deps_calls: list[Path] = []
+    docx_calls: list[tuple[Path, bool]] = []
     llama_calls: list[dict] = []
     stop_calls: list[dict] = []
     link_calls: list[tuple[str, Path | None]] = []
 
     monkeypatch.setattr(ocr.subprocess, "run", fake_run)
     monkeypatch.setattr(setup_env, "upgrade_venv_deps", lambda py: deps_calls.append(py))
+    monkeypatch.setattr(
+        setup_env,
+        "ensure_docx_js",
+        lambda d, upgrade=False: docx_calls.append((d, upgrade)) or (repo / "tools" / "docx-js" / "node_modules"),
+    )
     monkeypatch.setattr(
         setup_env,
         "ensure_llama_server",
@@ -465,9 +471,145 @@ def test_cmd_update_flow(tmp_path, monkeypatch):
     assert ocr.main(["update", "--no-pull", "--all", "--agents", "claude"]) == 0
     assert git_calls == []
     assert deps_calls == [venv_py]
+    assert docx_calls == [(repo, True)]
     assert len(stop_calls) == 1
     assert len(llama_calls) == 1
     assert llama_calls[0]["force_download"] is True
     assert link_calls == [("claude", skill_src.resolve())]
     updated_cfg = catalog.load_config(config_path=cfg_path)
     assert updated_cfg["TTIEN_OCR_LLAMA_SERVER"].endswith("new-server.exe")
+
+
+def test_bundled_docx_skill_files():
+    skill_dir = SCRIPTS_DIR.parent
+    docx_dir = skill_dir / "docx"
+    assert not (docx_dir / "SKILL.md").exists()
+    for rel in (
+        "DOCX_SKILL.md",
+        "LICENSE.txt",
+        "scripts/office/validate.py",
+        "scripts/office/soffice.py",
+        "scripts/merge_runs.py",
+        "scripts/comment.py",
+        "scripts/accept_changes.py",
+    ):
+        assert (docx_dir / rel).is_file(), f"Missing bundled docx file: {rel}"
+
+
+def test_skill_md_has_interactive_docx_prompt():
+    skill_md = (SCRIPTS_DIR.parent / "SKILL.md").read_text(encoding="utf-8")
+    assert "docx/DOCX_SKILL.md" in skill_md
+    assert "docx-run" in skill_md
+    assert "docx-check" in skill_md
+    assert ".docx" in skill_md
+    assert "ask" in skill_md.lower() or "hỏi" in skill_md.lower()
+
+
+def test_parse_docx_subcommands():
+    parser = ocr.build_parser()
+    args_run = parser.parse_args(["docx-run", "build.js", "--out", "a.docx"])
+    assert args_run.command == "docx-run"
+    assert args_run.script_path == "build.js"
+    assert args_run.script_args == ["--out", "a.docx"]
+
+    args_chk = parser.parse_args(["docx-check", "out.docx", "--no-repair", "-v"])
+    assert args_chk.command == "docx-check"
+    assert args_chk.docx_path == "out.docx"
+    assert args_chk.no_repair is True
+    assert args_chk.verbose is True
+
+
+def test_cmd_docx_run_sets_node_path(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    nm = data_dir / "tools" / "docx-js" / "node_modules"
+    marker = nm / "docx" / "package.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text('{"name": "docx", "version": "9.0.0"}', encoding="utf-8")
+
+    js_script = tmp_path / "build.js"
+    js_script.write_text("console.log('ok');", encoding="utf-8")
+
+    cfg_path = tmp_path / "config.env"
+    catalog.save_config(
+        {
+            "TTIEN_OCR_DATA_DIR": str(data_dir),
+            "TTIEN_OCR_DOCX_NODE_MODULES": str(nm),
+        },
+        config_path=cfg_path,
+    )
+    monkeypatch.setenv("TTIEN_OCR_CONFIG", str(cfg_path))
+    monkeypatch.setenv("NODE_PATH", "/custom/lib")
+    monkeypatch.setattr(ocr.shutil, "which", lambda name: "/usr/bin/node" if name == "node" else None)
+
+    recorded: dict = {}
+
+    class FakeProc:
+        returncode = 0
+
+    def fake_run(cmd, env=None, check=False):
+        recorded["cmd"] = list(cmd)
+        recorded["env"] = dict(env or {})
+        return FakeProc()
+
+    monkeypatch.setattr(ocr.subprocess, "run", fake_run)
+    rc = ocr.main(["docx-run", str(js_script), "--out", "res.docx"])
+    assert rc == 0
+    assert recorded["cmd"] == ["/usr/bin/node", str(js_script.resolve()), "--out", "res.docx"]
+    node_path_parts = recorded["env"]["NODE_PATH"].split(ocr.os.pathsep)
+    assert node_path_parts[0] == str(nm.resolve())
+    assert "/custom/lib" in node_path_parts
+
+
+def test_cmd_docx_check_invokes_validator(tmp_path, monkeypatch):
+    docx_file = tmp_path / "sample.docx"
+    docx_file.write_bytes(b"PK\x03\x04")
+
+    venv_py = tmp_path / "venv_python.exe"
+    venv_py.write_bytes(b"py")
+
+    cfg_path = tmp_path / "config.env"
+    catalog.save_config(
+        {
+            "TTIEN_OCR_DATA_DIR": str(tmp_path),
+            "TTIEN_OCR_VENV_PYTHON": str(venv_py),
+        },
+        config_path=cfg_path,
+    )
+    monkeypatch.setenv("TTIEN_OCR_CONFIG", str(cfg_path))
+
+    calls: list[list[str]] = []
+
+    class FakeProc:
+        returncode = 0
+
+    def fake_run(cmd, env=None, check=False):
+        calls.append(list(cmd))
+        return FakeProc()
+
+    monkeypatch.setattr(ocr.subprocess, "run", fake_run)
+
+    validate_py = str((SCRIPTS_DIR.parent / "docx" / "scripts" / "office" / "validate.py").resolve())
+
+    assert ocr.main(["docx-check", str(docx_file)]) == 0
+    assert calls[0][:3] == [str(venv_py), validate_py, str(docx_file.resolve())]
+    assert "--auto-repair" in calls[0]
+
+    assert ocr.main(["docx-check", str(docx_file), "--no-repair", "-v"]) == 0
+    assert "--auto-repair" not in calls[1]
+    assert "--verbose" in calls[1]
+
+
+def test_ensure_docx_js_cached_and_missing_npm(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    nm = data_dir / "tools" / "docx-js" / "node_modules"
+    marker = nm / "docx" / "package.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text('{"name": "docx"}', encoding="utf-8")
+
+    # Cached marker returns immediately without invoking npm
+    monkeypatch.setattr(setup_env.shutil, "which", lambda _name: None)
+    assert setup_env.ensure_docx_js(data_dir) == nm
+
+    # Missing npm returns None cleanly instead of raising
+    marker.unlink()
+    assert setup_env.ensure_docx_js(data_dir) is None

@@ -5,6 +5,7 @@ Gói dự án & AI Agent Skill OCR **chạy hoàn toàn cục bộ (100% offline
 - **Đa nền tảng:** Windows (CUDA / Vulkan / CPU), macOS Apple Silicon (Metal), Linux (CUDA / Vulkan / CPU).
 - **Tự động cài đặt trên máy mới:** Clone repo và chạy 1 lệnh — tự tạo `.venv`, cài `chandra-ocr`, tải `llama.cpp` khớp GPU/OS, và tải model GGUF từ HuggingFace (`prithivMLmods/chandra-ocr-2-GGUF`).
 - **Tùy chọn nhiều mức lượng tử hóa (Quantization):** Tự gợi ý bản phù hợp với VRAM/RAM của máy (từ `Q2_K` ~1.98 GB đến `F16` ~9.03 GB) hoặc cho phép bạn chọn/chuyển đổi bất cứ lúc nào.
+- **Tích hợp xuất file Word (`.docx`) có cấu trúc:** Khi sử dụng qua AI Agent, skill sẽ hỏi xem bạn có muốn tạo thêm file `.docx` trình bày chuyên nghiệp từ kết quả OCR hay không, sử dụng bộ `docx` skill (`docx-js` + trình kiểm chuẩn OOXML XSD) tích hợp sẵn.
 - **Tương thích các AI Agent phổ biến:** Tự động gắn skill vào **Claude Code**, **Codex**, **Antigravity**, và **OpenCode**.
 
 ---
@@ -174,9 +175,25 @@ Bạn có thể yêu cầu Agent ở bất kỳ thư mục dự án nào, ví d�
 - *"Dùng ttien-ocr-skill để OCR file `hoa-don.pdf` trang 1-3 sang Markdown."*
 - *"Kiểm tra các bản quant của ttien-ocr-skill và chuyển sang `Q5_K_M`."*
 
+Mỗi khi bạn gọi `ttien-ocr-skill` để OCR tài liệu (nếu bạn chưa nêu rõ trước là chỉ lấy Markdown hoặc xuất Word), Agent sẽ **chủ động hỏi bạn có muốn tạo thêm file Word (`.docx`) trình bày có cấu trúc** từ kết quả OCR hay không. Nếu bạn đồng ý, Agent sẽ tự động dùng bộ [`docx`](skills/ttien-ocr-skill/docx/DOCX_SKILL.md) tích hợp sẵn trong `skills/ttien-ocr-skill/docx/`.
+
+### Xuất & kiểm chuẩn file Word (`.docx`) tích hợp
+
+- **Yêu cầu bổ sung:** Đã cài **Node.js** (để chạy `docx-js`). Thư viện npm `docx` được tự động cài cục bộ vào `tools/docx-js/` khi cài đặt hoặc trong lần đầu chạy `docx-run`. (Tuỳ chọn thêm LibreOffice `soffice` + `pdftoppm` nếu muốn render kiểm tra trực quan).
+- **Lệnh CLI hỗ trợ đa nền tảng:**
+
+```bash
+# Chạy script Node.js (docx-js) với NODE_PATH tự động trỏ tới gói docx đã cài
+python skills/ttien-ocr-skill/scripts/ocr.py docx-run build_docx.js
+
+# Kiểm chuẩn XML/XSD OOXML và xóa directory entries trong ZIP .docx
+python skills/ttien-ocr-skill/scripts/ocr.py docx-check ket-qua.docx
+```
+
 ---
 
 ## Giấy phép
 
 - Mã nguồn trong dự án này phát hành theo giấy phép **Apache-2.0** (xem [LICENSE](LICENSE)).
+- Bộ `docx` skill tích hợp tại `skills/ttien-ocr-skill/docx/` tuân theo giấy phép **Apache-2.0** (xem [docx LICENSE](skills/ttien-ocr-skill/docx/LICENSE.txt)).
 - Trọng số model **Chandra OCR 2** tải từ HuggingFace tuân theo giấy phép **OpenRAIL-M** của Datalab.
